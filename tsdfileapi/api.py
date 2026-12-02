@@ -93,6 +93,7 @@ from tsdfileapi.utils import call_request_hook
 from tsdfileapi.utils import check_filename
 from tsdfileapi.utils import choose_storage
 from tsdfileapi.utils import days_since_mod
+from tsdfileapi.utils import repair_folder_permissions
 from tsdfileapi.utils import sns_dir
 from tsdfileapi.utils import tenant_from_url
 from tsdfileapi.utils import trusted_proxies_to_trusted_downstream
@@ -1736,7 +1737,15 @@ class FileRequestHandler(AuthRequestHandler):
         # arbitrary order
         # if not returning what you want
         # then try next page
-        dir_map = await aio.os.scandir(path)
+        try:
+            dir_map = await aio.os.scandir(path)
+        except PermissionError:
+            if not self.backend_config.get("repair_listing_permissions", False):
+                raise
+            if not await repair_folder_permissions(path, self.export_dir):
+                raise
+            logger.info(f"repaired permissions of {path} for {self.requestor}")
+            dir_map = await aio.os.scandir(path)
         paginate = False
         files = []
         start_at = (current_page * pagination_value) - 1
