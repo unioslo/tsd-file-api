@@ -555,3 +555,22 @@ async def asystem(cmd, **options) -> int:
     """
     process = await asyncio.create_subprocess_exec(*cmd, **options)
     return await process.wait()
+
+
+async def repair_folder_permissions(path: str, root: str) -> bool:
+    """
+    Make a folder that another user created readable for the API user,
+    so that it can be listed. Folders outside root are left alone.
+
+    Returns whether the folder was changed.
+    """
+    root = await asyncio.to_thread(os.path.realpath, root)
+    target = await asyncio.to_thread(os.path.realpath, path)
+    if os.path.commonpath([root, target]) != root:
+        logger.error(f"not repairing permissions of {path}: outside {root}")
+        return False
+    status = await asystem(["sudo", "chmod", "g+r,o+rx", target])
+    if status != 0:
+        logger.error(f"could not repair permissions of {target}: exit status {status}")
+        return False
+    return True
