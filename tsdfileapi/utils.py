@@ -18,6 +18,7 @@ from collections.abc import Callable
 from collections.abc import Mapping
 from dataclasses import dataclass
 from ipaddress import ip_network
+from typing import Any
 from uuid import uuid4
 
 import tornado.log
@@ -32,6 +33,7 @@ from tsdfileapi.exc import ClientIllegalFiletypeError
 from tsdfileapi.exc import ClientSnsPathError
 from tsdfileapi.exc import ServerSnsError
 from tsdfileapi.exc import ServerStorageNotMountedError
+from tsdfileapi.exc import error_for_exception
 
 VALID_FORMID = re.compile(r"^[0-9]+$")
 PGP_KEY_FINGERPRINT = re.compile(r"^[0-9A-Z]{16}$")
@@ -499,6 +501,36 @@ class RequestHandler(tornado.web.RequestHandler):
         if self._request_context_var_token.old_value != contextvars.Token.MISSING:
             # Restore original value of the variable stored with the context -- Tornado is free to reuse tasks and thus contexts _between_ requests (crucially, one task cannot by nature process two requests at once though), which makes restoration mandatory so that logging done in context of the same task that finished processing this request, won't be "related" (through the context) to the "finished" request any longer -- it's just the right thing to do conceptually
             self._request_context_var.reset(self._request_context_var_token)
+
+    def additional_log_details(self) -> dict[str, Any]:
+        """Retrieve additional details for logging.
+
+        Returns:
+            str: details for appending to log output
+        """
+        additional_details = {}
+        if hasattr(self, "requestor"):
+            additional_details["Requestor"] = self.requestor
+        return additional_details
+
+    def _handle_request_exception(self, e: BaseException) -> None:
+        if isinstance(e, tornado.web.Finish):
+            super()._handle_request_exception(e)
+            return
+        if self._finished:
+            return
+        if self._headers_written:
+            super()._handle_request_exception(e)
+            return
+        error = error_for_exception(e, details=self.additional_log_details())
+        if isinstance(e, tornado.web.HTTPError):
+            self.log_exception(type(e), e, e.__traceback__)
+        else:
+            logger.exception(error.message)
+        for name, value in error.headers.items():
+            self.set_header(name, value)
+        self.set_status(error.status, reason=error.reason)
+        self.finish()
 
     parse_http_prefer_header_values = staticmethod(parse_http_prefer_header_values)
 

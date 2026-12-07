@@ -708,17 +708,6 @@ class AuthRequestHandler(RequestHandler):
                 except Exception as e:
                     logger.warning(f"could not close audit log engine: {e}")
 
-    def additional_log_details(self) -> dict[str, Any]:
-        """Retrieve additional details for logging.
-
-        Returns:
-            str: details for appending to log output
-        """
-        additional_details = {}
-        if hasattr(self, "requestor"):
-            additional_details["Requestor"] = self.requestor
-        return additional_details
-
     def decrypt_nacl_headers(self, headers: tornado.httputil.HTTPHeaders) -> None:
         if not headers.get("Nacl-Chunksize"):
             raise ClientError("Missing Nacl-Chunksize header - cannot decrypt data")
