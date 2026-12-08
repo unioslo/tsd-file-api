@@ -708,17 +708,6 @@ class AuthRequestHandler(RequestHandler):
                 except Exception as e:
                     logger.warning(f"could not close audit log engine: {e}")
 
-    def additional_log_details(self) -> dict[str, Any]:
-        """Retrieve additional details for logging.
-
-        Returns:
-            str: details for appending to log output
-        """
-        additional_details = {}
-        if hasattr(self, "requestor"):
-            additional_details["Requestor"] = self.requestor
-        return additional_details
-
     def decrypt_nacl_headers(self, headers: tornado.httputil.HTTPHeaders) -> None:
         if not headers.get("Nacl-Chunksize"):
             raise ClientError("Missing Nacl-Chunksize header - cannot decrypt data")
@@ -1345,10 +1334,24 @@ class FileRequestHandler(AuthRequestHandler):
         try:
             for processed in self.data_buffer(data):
                 await self.store_processed_data(processed)
-        except:
-            await self.target_file.close()
-            await aio.os.rename(self.path, self.path_part)
-            raise
+        except BaseException as e:
+            try:
+                if self.target_file and not self.target_file.closed:
+                    await self.target_file.close()
+            except Exception:
+                logger.exception("could not close failed upload")
+            try:
+                await aio.os.rename(self.path, self.path_part)
+            except Exception:
+                logger.exception("could not restore failed upload path")
+            if not isinstance(e, Exception):
+                raise
+            error = error_for_exception(e, details=self.additional_log_details())
+            logger.exception(error.message)
+            for name, value in error.headers.items():
+                self.set_header(name, value)
+            self.set_status(error.status, reason=error.reason)
+            self.finish()
 
     async def store_processed_data(self, data: bytes):
         await self.target_file.write(data)

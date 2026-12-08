@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import concurrent.futures
+import errno
 import json
 import logging
 import math
@@ -15,9 +16,11 @@ import tempfile
 import time
 import unittest
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
+from unittest import mock
 
 import backoff
 import libnacl.public
@@ -28,8 +31,12 @@ from pyresumable.resumables import SerialResumable
 from pysquril import AsyncPostgresBackend
 from pysquril import async_postgres_init
 from tornado.escape import url_escape
+from tornado.httpclient import AsyncHTTPClient
 from tornado.httpclient import HTTPClient
+from tornado.httpclient import HTTPError
 from tornado.httpclient import HTTPRequest
+from tornado.httpserver import HTTPServer
+from tornado.netutil import bind_sockets
 from tsdapiclient import fileapi
 
 from tsdfileapi.auth import process_access_token
@@ -365,6 +372,181 @@ class TestFileApi(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await_file(uploaded_file))
         self.assertEqual(md5sum(self.example_csv), md5sum(uploaded_file))
         self.assertEqual(resp.status_code, 201)
+
+    def _in_process_api(self):
+        """Helper for importing the tsdfileapi.api module
+
+        The api module runs set_config() during import, which tries to load sys.argv[1]
+        as a YAML config file and optionally assign port using sys.argv[2]. In most cases
+        sys.argv has more than one element when executing tests (which the API would think
+        were intended for it), so we temporarily reassign this value.
+
+        If tsdfileapi.api is already imported (in sys.modules), we return the module from
+        there instead.
+        """
+        if "tsdfileapi.api" in sys.modules:
+            return sys.modules["tsdfileapi.api"]
+        original_argv = sys.argv
+        sys.argv = original_argv[:1]
+        try:
+            import tsdfileapi.api as api
+        finally:
+            sys.argv = original_argv
+        return api
+
+    @asynccontextmanager
+    async def _in_process_stream_server(self):
+        """Run a file API instance with stream endpoint for tests
+
+        Most of the tests in this module target an externally orchestrated,
+        already running instance of the file API.
+        The purpose of this function is to spin up a limited-scope instance of the API
+        (with default configuration on a random local port) that tests are able to modify in memory,
+        e.g. using unittest.mock to patch objects and exhibit behaviors that would otherwise be
+        challenging to target via tests.
+
+        As a concrete example: quota tests use this to test the behavior of endpoints when the
+        disk reports that quotas have been exceeded.
+        """
+        api = self._in_process_api()
+        original_buffer_size = api.options.tenant_storage_write_buffer_size
+        api.options.tenant_storage_write_buffer_size = 1
+        app = api.Application(
+            [
+                (
+                    r"/v1/(.*)/files/stream/(.*)",
+                    api.FileRequestHandler,
+                    dict(backend="files_import", namespace="files", endpoint="stream"),
+                )
+            ],
+            debug=False,
+            default_handler_class=api.FallbackHandler,
+            default_handler_args={"status_code": 404},
+        )
+        sockets = bind_sockets(0, address="127.0.0.1")
+        server = HTTPServer(app)
+        server.add_sockets(sockets)
+        try:
+            yield api, sockets[0].getsockname()[1]
+        finally:
+            server.stop()
+            api.options.tenant_storage_write_buffer_size = original_buffer_size
+
+    def _in_process_token(self) -> str:
+        return gen_test_token_for_user(self.config, "p11-quota-test")
+
+    async def _stream_request_status(
+        self, port: int, method: str, path: str, body: bytes
+    ) -> int:
+        client = AsyncHTTPClient(force_instance=True)
+        try:
+            request = HTTPRequest(
+                f"http://127.0.0.1:{port}{path}",
+                method=method,
+                body=body,
+                headers={"Authorization": "Bearer " + self._in_process_token()},
+                request_timeout=10,
+            )
+            try:
+                response = await client.fetch(request, raise_error=False)
+                return response.code
+            except HTTPError as e:
+                return e.code
+        finally:
+            client.close()
+
+    async def _stream_finalisation_status(self, method: str, failure: str) -> int:
+        api = self._in_process_api()
+        if failure == "close":
+
+            class QuotaExceededOnClose:
+                closed = False
+
+                async def write(self, data: bytes) -> int:
+                    return len(data)
+
+                async def close(self) -> None:
+                    self.closed = True
+                    raise OSError(errno.EDQUOT, "Disk quota exceeded")
+
+            async def aopen_with_failing_close(*args, **kwargs):
+                return QuotaExceededOnClose()
+
+            patcher = mock.patch.object(api, "aopen", new=aopen_with_failing_close)
+        else:
+
+            async def raise_quota_exceeded(*args, **kwargs):
+                raise OSError(errno.EDQUOT, "Disk quota exceeded")
+
+            patcher = mock.patch.object(api.aio.os, "rename", new=raise_quota_exceeded)
+        async with self._in_process_stream_server() as (_, port):
+            with patcher:
+                path = f"/v1/p11/files/stream/quota-{failure}"
+                if method == "PATCH":
+                    path += f"?chunk=1&id={uuid.uuid4()}"
+                return await self._stream_request_status(
+                    port, method, path, b"quota exceeded"
+                )
+
+    async def test_quota_exceeded_during_streaming_upload_returns_507(
+        self,
+    ) -> None:
+        api = self._in_process_api()
+
+        async def raise_quota_exceeded(handler, data: bytes) -> None:
+            raise OSError(errno.EDQUOT, "Disk quota exceeded")
+
+        async with self._in_process_stream_server() as (_, port):
+            with mock.patch.object(
+                api.FileRequestHandler,
+                "store_processed_data",
+                new=raise_quota_exceeded,
+            ):
+                status = await self._stream_request_status(
+                    port,
+                    "PUT",
+                    "/v1/p11/files/stream/quota-exceeded",
+                    b"quota exceeded",
+                )
+
+        self.assertEqual(status, 507)
+
+    async def test_quota_exceeded_during_resumable_chunk_upload_returns_507(
+        self,
+    ) -> None:
+        api = self._in_process_api()
+
+        async def raise_quota_exceeded(*args, **kwargs) -> None:
+            raise OSError(errno.EDQUOT, "Disk quota exceeded")
+
+        async with self._in_process_stream_server() as (_, port):
+            with mock.patch.object(
+                api.SerialResumable, "add_chunk", new=raise_quota_exceeded
+            ):
+                status = await self._stream_request_status(
+                    port,
+                    "PATCH",
+                    f"/v1/p11/files/stream/quota-exceeded?chunk=1&id={uuid.uuid4()}",
+                    b"quota exceeded",
+                )
+
+        self.assertEqual(status, 507)
+
+    async def test_quota_exceeded_during_put_finalisation_returns_507(
+        self,
+    ) -> None:
+        for failure in ("close", "rename"):
+            with self.subTest(failure=failure):
+                status = await self._stream_finalisation_status("PUT", failure)
+                self.assertEqual(status, 507)
+
+    async def test_quota_exceeded_during_patch_finalisation_returns_507(
+        self,
+    ) -> None:
+        for failure in ("close", "rename"):
+            with self.subTest(failure=failure):
+                status = await self._stream_finalisation_status("PATCH", failure)
+                self.assertEqual(status, 507)
 
     # Informational
     # --------------
@@ -3196,6 +3378,12 @@ def main() -> None:
         "test_I_put_file_to_streaming_endpoint_no_chunked_encoding_data_binary",
         "test_K_put_stream_file_chunked_transfer_encoding",
     ]
+    quota = [
+        "test_quota_exceeded_during_streaming_upload_returns_507",
+        "test_quota_exceeded_during_resumable_chunk_upload_returns_507",
+        "test_quota_exceeded_during_put_finalisation_returns_507",
+        "test_quota_exceeded_during_patch_finalisation_returns_507",
+    ]
     export = [
         # export
         "test_ZJ_export_file_restrictions_enforced",
@@ -3267,7 +3455,9 @@ def main() -> None:
     elif len(sys.argv) == 2:
         print("usage:")
         print("python3 tsdfileapi/test_file_api.py config.yaml ARGS")
-        print("ARGS: all, base, names, pipelines, export, basic-stream, dirs, listing")
+        print(
+            "ARGS: all, base, names, pipelines, export, basic-stream, quota, dirs, listing"
+        )
         sys.exit(0)
     if "base" in sys.argv:
         tests.extend(base)
@@ -3281,6 +3471,8 @@ def main() -> None:
         tests.extend(export)
     if "basic-stream" in sys.argv:
         tests.extend(basic_to_stream)
+    if "quota" in sys.argv:
+        tests.extend(quota)
     if "reserved" in sys.argv:
         tests.extend(reserved)
     if "listing" in sys.argv:
@@ -3314,6 +3506,7 @@ def main() -> None:
         tests.extend(dirs)
         tests.extend(export)
         tests.extend(basic_to_stream)
+        tests.extend(quota)
         tests.extend(reserved)
         tests.extend(listing)
         tests.extend(delete)
