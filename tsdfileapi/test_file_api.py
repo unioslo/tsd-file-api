@@ -374,6 +374,16 @@ class TestFileApi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status_code, 201)
 
     def _in_process_api(self):
+        """Helper for importing the tsdfileapi.api module
+
+        The api module runs set_config() during import, which tries to load sys.argv[1]
+        as a YAML config file and optionally assign port using sys.argv[2]. In most cases
+        sys.argv has more than one element when executing tests (which the API would think
+        were intended for it), so we temporarily reassign this value.
+
+        If tsdfileapi.api is already imported (in sys.modules), we return the module from
+        there instead.
+        """
         if "tsdfileapi.api" in sys.modules:
             return sys.modules["tsdfileapi.api"]
         original_argv = sys.argv
@@ -386,6 +396,18 @@ class TestFileApi(unittest.IsolatedAsyncioTestCase):
 
     @asynccontextmanager
     async def _in_process_stream_server(self):
+        """Run a file API instance with stream endpoint for tests
+
+        Most of the tests in this module target an externally orchestrated,
+        already running instance of the file API.
+        The purpose of this function is to spin up a limited-scope instance of the API
+        (with default configuration on a random local port) that tests are able to modify in memory,
+        e.g. using unittest.mock to patch objects and exhibit behaviors that would otherwise be
+        challenging to target via tests.
+
+        As a concrete example: quota tests use this to test the behavior of endpoints when the
+        disk reports that quotas have been exceeded.
+        """
         api = self._in_process_api()
         original_buffer_size = api.options.tenant_storage_write_buffer_size
         api.options.tenant_storage_write_buffer_size = 1
