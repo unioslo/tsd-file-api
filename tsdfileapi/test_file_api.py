@@ -18,6 +18,7 @@ import uuid
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
+from unittest import mock
 
 import backoff
 import libnacl.public
@@ -39,6 +40,7 @@ from tsdfileapi.tokens import get_test_token_for_p12
 from tsdfileapi.utils import choose_storage
 from tsdfileapi.utils import find_tenant_storage_path
 from tsdfileapi.utils import md5sum
+from tsdfileapi.utils import repair_folder_permissions
 from tsdfileapi.utils import set_mtime
 from tsdfileapi.utils import sns_dir
 
@@ -3046,6 +3048,30 @@ class TestFileApi(unittest.IsolatedAsyncioTestCase):
             "/ess/projects01/p11/home/p11-user",
         )
 
+    async def test_repair_folder_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = os.path.realpath(td)
+            folder = f"{root}/p11-user/files"
+            os.makedirs(folder)
+            with mock.patch(
+                "tsdfileapi.utils.asystem", new_callable=mock.AsyncMock
+            ) as asystem:
+                asystem.return_value = 0
+                self.assertTrue(await repair_folder_permissions(folder, root))
+                asystem.assert_awaited_once_with(["sudo", "chmod", "g+r,o+rx", folder])
+
+                asystem.reset_mock()
+                for outside in [
+                    f"{folder}/../../..",
+                    f"{root}/../elsewhere",
+                    f"{root}-sibling",
+                ]:
+                    self.assertFalse(await repair_folder_permissions(outside, root))
+                asystem.assert_not_awaited()
+
+                asystem.return_value = 1
+                self.assertFalse(await repair_folder_permissions(folder, root))
+
     def test_home_backend(self) -> None:
         # simple file upload/download
 
@@ -3258,6 +3284,7 @@ def main() -> None:
     storage = [
         "test_find_tenant_storage_path",
         "test_choose_storage",
+        "test_repair_folder_permissions",
     ]
     home = [
         "test_home_backend",
